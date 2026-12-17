@@ -41,6 +41,9 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/violoop_vla11_esd.h>
+
+#include "dw-mipi-dsi2-vla11-esd.h"
 
 #include "rockchip_drm_drv.h"
 #include "rockchip_drm_vop.h"
@@ -316,6 +319,14 @@ struct dw_mipi_dsi2 {
 	 */
 	bool keep_init_clock_non_continuous;
 	bool esd_recovery_enabled;
+	bool jn_enabled;
+	u64 jn_ready_ms;
+	int jn_enable_error;
+	struct work_struct jn_sample_work;
+	bool jn_frame_seen;
+	atomic_t jn_host_fault;
+	struct jn_recovery jn;
+	enum jn_fault jn_request;
 	bool esd_monitor_running;
 	bool esd_removing;
 	unsigned long last_esd_modeset_request;
@@ -551,6 +562,7 @@ static void dw_mipi_dsi2_stop_vblank_watch(struct dw_mipi_dsi2 *dsi2)
 	if (dsi2->vblank_watch_held && dsi2->vblank_watch_crtc)
 		drm_crtc_vblank_put(dsi2->vblank_watch_crtc);
 
+	WRITE_ONCE(dsi2->jn_frame_seen, false);
 	dsi2->vblank_watch_held = false;
 	dsi2->vblank_watch_crtc = NULL;
 	dsi2->last_vblank_count = 0;
@@ -575,6 +587,7 @@ static void dw_mipi_dsi2_encoder_atomic_disable(struct drm_encoder *encoder,
 
 	WRITE_ONCE(dsi2->esd_monitor_running, false);
 	cancel_delayed_work_sync(&dsi2->esd_fault_poll_work);
+	cancel_work_sync(&dsi2->jn_sample_work);
 	dw_mipi_dsi2_stop_vblank_watch(dsi2);
 
 	if (!new_crtc_state || !new_crtc_state->self_refresh_active) {
@@ -1060,16 +1073,32 @@ static int dw_mipi_dsi2_recover_host(struct dw_mipi_dsi2 *dsi2)
 		dev_warn(dsi2->dev,
 			 "DSI BTA abort did not clear CRI_BUSY: status=0x%08x count=%u\n",
 			 status, dsi2->host_recovery_count);
+#if VLA11_ESD_DEBUG
 	else
 		dev_info(dsi2->dev,
 			 "DSI BTA abort cleared CRI_BUSY: status=0x%08x count=%u\n",
 			 status, dsi2->host_recovery_count);
+#endif
 
 	return ret;
 }
 
+static u64 jn_now_ms(void)
+{
+	return ktime_to_ms(ktime_get());
+}
+
+static bool dw_mipi_dsi2_jn_active(struct dw_mipi_dsi2 *dsi2)
+{
+	return READ_ONCE(dsi2->esd_monitor_running) &&
+	       READ_ONCE(dsi2->enabled) && !READ_ONCE(dsi2->esd_removing) &&
+	       dsi2->drm_dev && !READ_ONCE(dsi2->drm_dev->mode_config.suspend_state) &&
+	       dsi2->panel && dsi2->panel->dev->of_node == dsi2->client &&
+	       !dsi2->slave && !dsi2->master && pm_runtime_active(dsi2->dev);
+}
+
 static int dw_mipi_dsi2_force_current_modeset(struct dw_mipi_dsi2 *dsi2,
-					   u32 *generation)
+					   u32 *generation, bool *submitted)
 {
 	struct drm_device *drm = dsi2->drm_dev;
 	struct drm_mode_config *mode_config = &drm->mode_config;
@@ -1077,6 +1106,7 @@ static int dw_mipi_dsi2_force_current_modeset(struct dw_mipi_dsi2 *dsi2,
 	struct drm_crtc *crtc;
 	struct drm_crtc_state *crtc_state;
 	bool target_found = false;
+	bool jn_locked = false;
 	int i, ret;
 
 	drm_modeset_lock_all(drm);
@@ -1111,6 +1141,20 @@ static int dw_mipi_dsi2_force_current_modeset(struct dw_mipi_dsi2 *dsi2,
 			goto put_state;
 		}
 
+		if (dsi2->jn_enabled) {
+			if (crtc_state->self_refresh_active ||
+			    !dw_mipi_dsi2_jn_active(dsi2)) {
+				ret = -ECANCELED;
+				goto put_state;
+			}
+			ret = jn3929595a_esd_begin(dsi2->panel, dsi2->jn.power_seq);
+			if (ret)
+				goto put_state;
+			jn_locked = true;
+			dev_warn_ratelimited(dsi2->dev,
+				"JN ESD recovery trigger: reason=%u gen=%u\n",
+				dsi2->jn_request, *generation);
+		}
 		crtc_state->mode_changed = true;
 		crtc_state->connectors_changed = true;
 		target_found = true;
@@ -1123,13 +1167,22 @@ static int dw_mipi_dsi2_force_current_modeset(struct dw_mipi_dsi2 *dsi2,
 	}
 
 	state->allow_modeset = true;
+	if (submitted)
+		*submitted = true;
 	ret = drm_atomic_helper_commit_duplicated_state(state,
 							 mode_config->acquire_ctx);
 	/* The blocking recovery commit advances its own disable generation. */
+	if (!ret && jn_locked) {
+		ret = READ_ONCE(dsi2->jn_enable_error);
+		if (!ret)
+			WRITE_ONCE(dsi2->jn_ready_ms, jn_now_ms() + 300);
+	}
 	if (!ret)
 		*generation = atomic_read(&dsi2->esd_lifecycle_generation);
 
 put_state:
+	if (jn_locked)
+		jn3929595a_esd_end(dsi2->panel);
 	drm_atomic_state_put(state);
 unlock:
 	drm_modeset_unlock_all(drm);
@@ -1157,6 +1210,54 @@ static int dw_mipi_dsi2_verify_vblank_progress(struct dw_mipi_dsi2 *dsi2,
 	return *after != *before ? 0 : -ETIMEDOUT;
 }
 
+static void dw_mipi_dsi2_jn_recover(struct dw_mipi_dsi2 *dsi2)
+{
+	struct jn_recovery *s = &dsi2->jn;
+	enum jn_fault reason = dsi2->jn_request;
+	u64 before = 0, after = 0;
+	u32 gen = s->generation;
+	bool submitted = false;
+	int ret;
+
+	if (!dw_mipi_dsi2_jn_active(dsi2))
+		goto out;
+	ret = dw_mipi_dsi2_force_current_modeset(dsi2, &gen, &submitted);
+	if (ret || gen != s->generation + 1) {
+		/* No blind retries after an ambiguous submission. */
+		if (submitted) {
+			s->generation = atomic_read(&dsi2->esd_lifecycle_generation);
+			s->stopped = true;
+		} else if (ret == -EBUSY) {
+			s->cooldown = jn_now_ms() + 150;
+		} else {
+			jn_new_session(s, gen, s->power_seq, jn_now_ms());
+		}
+		dev_warn_ratelimited(dsi2->dev,
+			"JN ESD aborted: reason=%u ret=%d submitted=%d gen=%u\n",
+			reason, ret, submitted, gen);
+		goto out;
+	}
+	jn_committed(s, reason, gen, jn_now_ms());
+	if (dw_mipi_dsi2_jn_active(dsi2) &&
+	    gen == atomic_read_acquire(&dsi2->esd_lifecycle_generation)) {
+		ret = dw_mipi_dsi2_verify_vblank_progress(dsi2, &before, &after);
+#if VLA11_ESD_DEBUG
+		dev_warn(dsi2->dev,
+			 "JN ESD commit: reason=%u gen=%u vblank=%llu->%llu ret=%d\n",
+			 reason, gen, before, after, ret);
+#else
+		if (ret)
+			dev_warn_ratelimited(dsi2->dev,
+				"JN ESD vblank failed: reason=%u gen=%u ret=%d\n",
+				reason, gen, ret);
+#endif
+		if (ret && s->feedback < 3)
+			jn_note(s, JN_HOST, jn_now_ms(), true);
+	}
+out:
+	atomic_set_release(&dsi2->esd_modeset_pending, 0);
+}
+
 static void dw_mipi_dsi2_esd_modeset_work(struct work_struct *work)
 {
 	struct dw_mipi_dsi2 *dsi2 =
@@ -1165,6 +1266,11 @@ static void dw_mipi_dsi2_esd_modeset_work(struct work_struct *work)
 	u32 generation = READ_ONCE(dsi2->esd_modeset_generation);
 	unsigned int attempt;
 	int ret = -EIO;
+
+	if (dsi2->jn_enabled) {
+		dw_mipi_dsi2_jn_recover(dsi2);
+		return;
+	}
 
 	if (!dsi2->drm_dev || !READ_ONCE(dsi2->enabled)) {
 		ret = -ENODEV;
@@ -1191,7 +1297,7 @@ static void dw_mipi_dsi2_esd_modeset_work(struct work_struct *work)
 			ret = -ENODEV;
 			break;
 		}
-		ret = dw_mipi_dsi2_force_current_modeset(dsi2, &generation);
+		ret = dw_mipi_dsi2_force_current_modeset(dsi2, &generation, NULL);
 		if (ret) {
 			dev_err(dsi2->dev,
 				"panel ESD atomic modeset attempt %u failed: %d\n",
@@ -1213,9 +1319,11 @@ static void dw_mipi_dsi2_esd_modeset_work(struct work_struct *work)
 
 	if (!ret) {
 		WRITE_ONCE(dsi2->consecutive_read_timeouts, 0);
+#if VLA11_ESD_DEBUG
 		dev_warn(dsi2->dev,
 			 "panel ESD DRM modeset recovery verified: vblank=%llu->%llu\n",
 			 vblank_before, vblank_after);
+#endif
 	}
 
 out:
@@ -1229,6 +1337,10 @@ static void dw_mipi_dsi2_request_esd_modeset(struct dw_mipi_dsi2 *dsi2)
 {
 	u32 generation = atomic_read_acquire(&dsi2->esd_lifecycle_generation);
 
+	if (dsi2->jn_enabled) {
+		atomic_set(&dsi2->jn_host_fault, 1);
+		return;
+	}
 	if (!dsi2->esd_recovery_enabled || !READ_ONCE(dsi2->enabled) ||
 	    READ_ONCE(dsi2->esd_removing))
 		return;
@@ -1249,6 +1361,7 @@ static void dw_mipi_dsi2_check_vblank_liveness(struct dw_mipi_dsi2 *dsi2)
 {
 	struct drm_crtc *crtc = READ_ONCE(dsi2->encoder.crtc);
 	u64 count;
+	unsigned int interval = dsi2->jn_enabled ? 300 : DSI2_ESD_VBLANK_CHECK_MS;
 	int ret;
 
 	if (!crtc || !READ_ONCE(dsi2->enabled) ||
@@ -1272,7 +1385,7 @@ static void dw_mipi_dsi2_check_vblank_liveness(struct dw_mipi_dsi2 *dsi2)
 	}
 
 	if (time_before(jiffies, dsi2->last_vblank_check +
-			msecs_to_jiffies(DSI2_ESD_VBLANK_CHECK_MS)))
+			msecs_to_jiffies(interval)))
 		return;
 
 	count = drm_crtc_vblank_count(crtc);
@@ -1282,18 +1395,103 @@ static void dw_mipi_dsi2_check_vblank_liveness(struct dw_mipi_dsi2 *dsi2)
 		    DSI2_ESD_VBLANK_STALL_LIMIT) {
 			dev_warn(dsi2->dev,
 				 "VOP frame output stalled for %ums at vblank=%llu; requesting coordinated DRM recovery\n",
-				 DSI2_ESD_VBLANK_CHECK_MS *
-				 DSI2_ESD_VBLANK_STALL_LIMIT,
+				 interval * DSI2_ESD_VBLANK_STALL_LIMIT,
 				 count);
 			dsi2->vblank_stall_checks = 0;
 			dw_mipi_dsi2_request_esd_modeset(dsi2);
 		}
 	} else {
 		dsi2->vblank_stall_checks = 0;
+		if (dsi2->jn_enabled)
+			WRITE_ONCE(dsi2->jn_frame_seen, true);
 	}
 
 	dsi2->last_vblank_count = count;
 	dsi2->last_vblank_check = jiffies;
+}
+
+static enum jn_fault jn_classify(const struct jn_recovery *s, int ret,
+				 const u8 *data)
+{
+	if (ret)
+		return ret == -ETIMEDOUT ? JN_TIMEOUT : JN_RX;
+	if (!(data[0] | data[1] | data[2] | data[3]))
+		return JN_ZERO;
+	if (vla11_esd_healthy(data[0], data[1], data[2], 0))
+		return data[3] ? JN_COUNT : JN_OK;
+
+	return s->qualified && data[3] ? JN_COUNT : JN_PANEL;
+}
+
+/* Called by one worker only. Never take modeset locks here:
+ * encoder disable waits for this worker synchronously.
+ */
+static void dw_mipi_dsi2_jn_poll(struct work_struct *work)
+{
+	struct dw_mipi_dsi2 *dsi2 =
+		container_of(work, struct dw_mipi_dsi2, jn_sample_work);
+	struct jn_recovery *s = &dsi2->jn;
+	u64 now = jn_now_ms();
+	u32 gen = atomic_read_acquire(&dsi2->esd_lifecycle_generation);
+	u32 seq = 0, status;
+	u8 data[4] = {};
+	enum jn_fault fault;
+	int ret;
+
+	if (atomic_read_acquire(&dsi2->esd_modeset_pending) ||
+	    !dw_mipi_dsi2_jn_active(dsi2) ||
+	    now < READ_ONCE(dsi2->jn_ready_ms))
+		return;
+	if (!READ_ONCE(dsi2->jn_frame_seen) &&
+	    (!s->rebuilt || gen != s->generation))
+		return;
+	if (now < s->next_sample && !atomic_read(&dsi2->jn_host_fault))
+		return;
+
+	/* A desynchronised FIFO must not be probed with another DCS read. */
+	ret = jn3929595a_esd_sample(dsi2->panel, &seq, NULL);
+	if (ret || gen != s->generation || seq != s->power_seq) {
+		jn_new_session(s, gen, seq, now);
+		atomic_set(&dsi2->jn_host_fault, 0);
+		if (ret) {
+			s->next_sample += ret == -EAGAIN ? 1000 : 300;
+			return;
+		}
+		/* A power or mode transition invalidates our rebuild exemption. */
+		if (!READ_ONCE(dsi2->jn_frame_seen))
+			return;
+	}
+	if (s->stopped)
+		return;
+	if (atomic_xchg(&dsi2->jn_host_fault, 0))
+		jn_host_event(s, now);
+
+	if (now >= s->next_sample && s->pending != JN_RX) {
+		ret = jn3929595a_esd_sample(dsi2->panel, &seq, data);
+		now = jn_now_ms();
+		if (ret == -EHOSTDOWN || ret == -EAGAIN || ret == -ENODEV ||
+		    seq != s->power_seq || !dw_mipi_dsi2_jn_active(dsi2)) {
+			jn_new_session(s, gen, seq, now);
+			return;
+		}
+		fault = jn_classify(s, ret, data);
+		if (ret == -ETIMEDOUT &&
+		    (regmap_read(dsi2->regmap, DSI2_CORE_STATUS, &status) ||
+		     (status & (CRI_RD_DATA_AVAIL | CRI_BUSY | CRT_FIFOS_NOT_EMPTY))))
+			fault = JN_RX;
+		if (fault)
+			dev_warn_ratelimited(dsi2->dev,
+				"JN ESD fault=%u ret=%d 0a/0e/0f/05=%4ph gen=%u\n",
+				fault, ret, data, gen);
+		jn_sample(s, fault, data[3], now);
+	}
+	fault = jn_due(s, now);
+	if (!fault || !dw_mipi_dsi2_jn_active(dsi2))
+		return;
+	if (atomic_cmpxchg(&dsi2->esd_modeset_pending, 0, 1))
+		return;
+	dsi2->jn_request = fault;
+	schedule_work(&dsi2->esd_modeset_work);
 }
 
 static void dw_mipi_dsi2_esd_fault_poll_work(struct work_struct *work)
@@ -1307,7 +1505,11 @@ static void dw_mipi_dsi2_esd_fault_poll_work(struct work_struct *work)
 	    !READ_ONCE(dsi2->enabled) || READ_ONCE(dsi2->esd_removing))
 		return;
 	/* The modeset worker owns the hardware while rebuilding the pipeline. */
-	if (atomic_read(&dsi2->esd_modeset_pending))
+	if (atomic_read_acquire(&dsi2->esd_modeset_pending))
+		goto requeue;
+	if (dsi2->jn_enabled &&
+	    (jn_now_ms() < READ_ONCE(dsi2->jn_ready_ms) ||
+	     !dw_mipi_dsi2_jn_active(dsi2)))
 		goto requeue;
 
 	/*
@@ -1316,7 +1518,8 @@ static void dw_mipi_dsi2_esd_fault_poll_work(struct work_struct *work)
 	 * so preserve the controller's sticky summary with a cheap MMIO read.
 	 * This never sends a panel command and never resets a healthy display.
 	 */
-	if (!regmap_read(dsi2->regmap, INT_ST_MAIN, &int_st) && int_st) {
+	if (!regmap_read(dsi2->regmap, INT_ST_MAIN, &int_st) &&
+	    (dsi2->jn_enabled ? int_st & GENMASK(6, 0) : int_st)) {
 		WRITE_ONCE(dsi2->last_irq_fault, int_st);
 		fault_count = atomic_inc_return(&dsi2->irq_fault_count);
 		dev_warn_ratelimited(dsi2->dev,
@@ -1332,6 +1535,12 @@ static void dw_mipi_dsi2_esd_fault_poll_work(struct work_struct *work)
 	 * an in-memory counter read only; it never resets or refreshes the panel.
 	 */
 	dw_mipi_dsi2_check_vblank_liveness(dsi2);
+	/* Keep the 20 ms sticky-bit latch independent of blocking DCS reads.
+	 * Start only after live frame progression, or to follow up our own
+	 * commit (including the case where it produced no frames).
+	 */
+	if (dsi2->jn_enabled)
+		queue_work(system_freezable_wq, &dsi2->jn_sample_work);
 
 requeue:
 	if (!READ_ONCE(dsi2->esd_monitor_running))
@@ -1456,8 +1665,11 @@ static void dw_mipi_dsi2_encoder_atomic_enable(struct drm_encoder *encoder,
 	dw_mipi_dsi2_pre_enable(dsi2);
 
 	if (!(old_crtc_state && old_crtc_state->self_refresh_active)) {
-		if (dsi2->panel)
-			drm_panel_prepare(dsi2->panel);
+		if (dsi2->panel) {
+			ret = drm_panel_prepare(dsi2->panel);
+			if (dsi2->jn_enabled)
+				WRITE_ONCE(dsi2->jn_enable_error, ret);
+		}
 	}
 
 	dw_mipi_dsi2_enable(dsi2);
@@ -1466,7 +1678,12 @@ static void dw_mipi_dsi2_encoder_atomic_enable(struct drm_encoder *encoder,
 		rockchip_drm_crtc_standby(encoder->crtc, 0);
 
 	dsi2->enabled = true;
-	if (dsi2->esd_recovery_enabled && !READ_ONCE(dsi2->esd_removing)) {
+	if ((dsi2->esd_recovery_enabled || dsi2->jn_enabled) &&
+	    !READ_ONCE(dsi2->esd_removing)) {
+		if (dsi2->jn_enabled) {
+			atomic_set(&dsi2->jn_host_fault, 0);
+			WRITE_ONCE(dsi2->jn_ready_ms, jn_now_ms() + 3000);
+		}
 		WRITE_ONCE(dsi2->esd_monitor_running, true);
 		mod_delayed_work(system_wq, &dsi2->esd_fault_poll_work,
 				 msecs_to_jiffies(DSI2_ESD_FAULT_POLL_MS));
@@ -1476,8 +1693,11 @@ static void dw_mipi_dsi2_encoder_atomic_enable(struct drm_encoder *encoder,
 		dsi2->slave->enabled = true;
 
 	if (!(old_crtc_state && old_crtc_state->self_refresh_active)) {
-		if (dsi2->panel)
-			drm_panel_enable(dsi2->panel);
+		if (dsi2->panel) {
+			ret = drm_panel_enable(dsi2->panel);
+			if (dsi2->jn_enabled && ret)
+				WRITE_ONCE(dsi2->jn_enable_error, ret);
+		}
 	}
 
 	DRM_DEV_INFO(dsi2->dev, "final DSI-Link bandwidth: %u x %d %s\n",
@@ -1595,7 +1815,12 @@ static void dw_mipi_dsi2_loader_protect(struct dw_mipi_dsi2 *dsi2, bool on)
 				 "loader handoff IPI packet cached: 0x%04x\n",
 				 dsi2->active_ipi_pkt);
 		}
-		if (dsi2->esd_recovery_enabled && !READ_ONCE(dsi2->esd_removing)) {
+		if ((dsi2->esd_recovery_enabled || dsi2->jn_enabled) &&
+		    !READ_ONCE(dsi2->esd_removing)) {
+			if (dsi2->jn_enabled) {
+				atomic_set(&dsi2->jn_host_fault, 0);
+				WRITE_ONCE(dsi2->jn_ready_ms, jn_now_ms() + 3000);
+			}
 			WRITE_ONCE(dsi2->esd_monitor_running, true);
 			mod_delayed_work(system_wq, &dsi2->esd_fault_poll_work,
 					 msecs_to_jiffies(DSI2_ESD_FAULT_POLL_MS));
@@ -1603,7 +1828,10 @@ static void dw_mipi_dsi2_loader_protect(struct dw_mipi_dsi2 *dsi2, bool on)
 	} else {
 		WRITE_ONCE(dsi2->esd_monitor_running, false);
 		cancel_delayed_work_sync(&dsi2->esd_fault_poll_work);
+		cancel_work_sync(&dsi2->jn_sample_work);
 		dw_mipi_dsi2_stop_vblank_watch(dsi2);
+		if (dsi2->jn_enabled)
+			atomic_inc(&dsi2->esd_lifecycle_generation);
 		pm_runtime_put(dsi2->dev);
 		phy_exit(dsi2->dcphy);
 		dsi2->phy_enabled = false;
@@ -2001,6 +2229,8 @@ static int dw_mipi_dsi2_bind(struct device *dev, struct device *master,
 	int ret;
 
 	dsi2->drm_dev = drm_dev;
+	if (dsi2->jn_enabled)
+		WRITE_ONCE(dsi2->esd_removing, false);
 
 	if (dsi2->master)
 		return 0;
@@ -2082,6 +2312,16 @@ static void dw_mipi_dsi2_unbind(struct device *dev, struct device *master,
 {
 	struct dw_mipi_dsi2 *dsi2 = dev_get_drvdata(dev);
 
+	if (dsi2->jn_enabled) {
+		WRITE_ONCE(dsi2->esd_removing, true);
+		WRITE_ONCE(dsi2->esd_monitor_running, false);
+		cancel_delayed_work_sync(&dsi2->esd_fault_poll_work);
+		cancel_work_sync(&dsi2->jn_sample_work);
+		cancel_work_sync(&dsi2->esd_modeset_work);
+		dw_mipi_dsi2_stop_vblank_watch(dsi2);
+		atomic_set(&dsi2->esd_modeset_pending, 0);
+		atomic_inc(&dsi2->esd_lifecycle_generation);
+	}
 	if (dsi2->sub_dev.connector) {
 		rockchip_drm_unregister_sub_dev(&dsi2->sub_dev);
 
@@ -2149,6 +2389,10 @@ static irqreturn_t dw_mipi_dsi2_irq_handler(int irq, void *dev_id)
 	 * DRM recovery from process context.  Do not poll faster and do not
 	 * recover without an actual DSI fault interrupt.
 	 */
+	if ((int_st & GENMASK(6, 0)) && READ_ONCE(dsi2->jn_enabled) &&
+	    READ_ONCE(dsi2->esd_monitor_running))
+		atomic_set(&dsi2->jn_host_fault, 1);
+
 	if (int_st && dsi2->esd_recovery_enabled &&
 	    READ_ONCE(dsi2->esd_monitor_running)) {
 		WRITE_ONCE(dsi2->last_irq_fault, int_st);
@@ -2210,6 +2454,11 @@ static int dw_mipi_dsi2_host_attach(struct mipi_dsi_host *host,
 	if (ret)
 		return ret;
 
+	WRITE_ONCE(dsi2->jn_enabled,
+		   IS_REACHABLE(CONFIG_DRM_PANEL_JUJING_JN3929595A) &&
+		   !dsi2->slave && device->lanes == 4 &&
+		   device->format == MIPI_DSI_FMT_RGB888 &&
+		   violoop_vla11_esd_profile(device) == VLA11_ESD_JN);
 	ret = component_add(dsi2->dev, &dw_mipi_dsi2_ops);
 	if (ret)
 		return ret;
@@ -2243,6 +2492,18 @@ static int dw_mipi_dsi2_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
+static bool dw_mipi_dsi2_jn_read(struct dw_mipi_dsi2 *dsi2,
+				 const struct mipi_dsi_msg *msg)
+{
+	const u8 *cmd = msg->tx_buf;
+
+	if (!dsi2->jn_enabled || msg->type != MIPI_DSI_DCS_READ ||
+	    msg->channel || msg->tx_len != 1 || msg->rx_len != 1)
+		return false;
+
+	return *cmd == 0x0a || *cmd == 0x0e || *cmd == 0x0f || *cmd == 0x05;
+}
+
 static int dw_mipi_dsi2_read_from_fifo(struct dw_mipi_dsi2 *dsi2,
 				      const struct mipi_dsi_msg *msg)
 {
@@ -2270,7 +2531,18 @@ static int dw_mipi_dsi2_read_from_fifo(struct dw_mipi_dsi2 *dsi2,
 		return ret;
 	}
 
-	regmap_read(dsi2->regmap, DSI2_CRI_RX_HDR, &val);
+	ret = regmap_read(dsi2->regmap, DSI2_CRI_RX_HDR, &val);
+	if (dw_mipi_dsi2_jn_read(dsi2, msg)) {
+		if (ret)
+			return ret;
+		/* A corrupt long response can still have a plausible first byte. */
+		if (!jn_valid_header(val)) {
+			dev_warn_ratelimited(dsi2->dev, "JN invalid RX header %08x\n", val);
+			return -EPROTO;
+		}
+		payload[0] = val >> 8;
+		return 0;
+	}
 	data_type = val & 0x3f;
 
 	if (mipi_dsi_packet_format_is_short(data_type)) {
@@ -2333,6 +2605,14 @@ static ssize_t dw_mipi_dsi2_transfer(struct dw_mipi_dsi2 *dsi2,
 		}
 	}
 
+	if (dw_mipi_dsi2_jn_read(dsi2, msg)) {
+		ret = regmap_read(dsi2->regmap, DSI2_CORE_STATUS, &val);
+		if (ret || (val & CRI_RD_DATA_AVAIL)) {
+			ret = ret ?: -EPROTO;
+			goto err;
+		}
+	}
+
 	if (!dsi2->keep_init_clock_non_continuous || dsi2->enabled)
 		dw_mipi_dsi2_clk_management(dsi2);
 	regmap_update_bits(dsi2->regmap, DSI2_DSI_VID_TX_CFG,
@@ -2389,6 +2669,13 @@ static ssize_t dw_mipi_dsi2_transfer(struct dw_mipi_dsi2 *dsi2,
 		ret = cri_fifos_wait_avail(dsi2);
 		if (ret)
 			goto err;
+		if (dw_mipi_dsi2_jn_read(dsi2, msg)) {
+			ret = regmap_read(dsi2->regmap, DSI2_CORE_STATUS, &val);
+			if (ret || (val & CRI_RD_DATA_AVAIL)) {
+				ret = ret ?: -EPROTO;
+				goto err;
+			}
+		}
 	} else {
 		ret = cri_fifos_wait_avail(dsi2);
 		if (ret) {
@@ -2475,6 +2762,7 @@ static int dw_mipi_dsi2_probe(struct platform_device *pdev)
 	dsi2->pdata = of_device_get_match_data(dev);
 	mutex_init(&dsi2->transfer_lock);
 	INIT_WORK(&dsi2->esd_modeset_work, dw_mipi_dsi2_esd_modeset_work);
+	INIT_WORK(&dsi2->jn_sample_work, dw_mipi_dsi2_jn_poll);
 	INIT_DELAYED_WORK(&dsi2->esd_fault_poll_work,
 			  dw_mipi_dsi2_esd_fault_poll_work);
 	atomic_set(&dsi2->esd_modeset_pending, 0);
@@ -2598,6 +2886,7 @@ static int dw_mipi_dsi2_remove(struct platform_device *pdev)
 	WRITE_ONCE(dsi2->esd_removing, true);
 	WRITE_ONCE(dsi2->esd_monitor_running, false);
 	cancel_delayed_work_sync(&dsi2->esd_fault_poll_work);
+	cancel_work_sync(&dsi2->jn_sample_work);
 	cancel_work_sync(&dsi2->esd_modeset_work);
 	dw_mipi_dsi2_stop_vblank_watch(dsi2);
 	mipi_dsi_host_unregister(&dsi2->host);
