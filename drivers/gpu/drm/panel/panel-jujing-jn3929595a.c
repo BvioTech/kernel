@@ -23,6 +23,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <drm/violoop_vla11_esd.h>
 
 #define JN3929595A_WIDTH_MM		65
 #define JN3929595A_HEIGHT_MM		76
@@ -40,6 +41,17 @@ struct jn3929595a {
 	bool prepared;
 	bool enabled;
 	bool display_on;
+	struct mutex power_lock;
+	bool esd;
+	bool touch_confirmed;
+	bool zero_brightness;
+	bool recovering;
+	u32 power_seq;
+#if VLA11_ESD_DEBUG
+	u32 checks;
+	int last_ret;
+	u8 sample[4];
+#endif
 };
 
 static const struct drm_display_mode jn3929595a_mode = {
@@ -334,12 +346,126 @@ static const struct drm_panel_funcs jn3929595a_panel_funcs = {
 	.get_orientation = jn3929595a_get_orientation,
 };
 
+/* One owner reads 05 last. The status file only returns this cached sample. */
+int jn3929595a_esd_sample(struct drm_panel *panel, u32 *power_seq, u8 *data)
+{
+	static const u8 commands[] = { 0x0a, 0x0e, 0x0f, 0x05 };
+	struct jn3929595a *ctx;
+	unsigned int i;
+	int ret = 0;
+
+	if (!panel || panel->funcs != &jn3929595a_panel_funcs)
+		return -ENODEV;
+	ctx = to_jn3929595a(panel);
+	mutex_lock(&ctx->lock);
+	*power_seq = ctx->power_seq;
+	if (!ctx->esd || !ctx->enabled || !ctx->prepared || !ctx->display_on ||
+	    !backlight_get_brightness(ctx->backlight)) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+
+	if (!ctx->touch_confirmed) {
+		if (!vla11_esd_touch_bound(panel->dev->of_node, VLA11_ESD_JN)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		ctx->touch_confirmed = true;
+#if VLA11_ESD_DEBUG
+		dev_info(panel->dev, "JN ESD monitor active, touch confirmed\n");
+#endif
+	}
+	if (!data)
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(commands); i++) {
+		ret = mipi_dsi_dcs_read(ctx->dsi, commands[i], data + i, 1);
+		if (ret != 1) {
+			ret = ret < 0 ? ret : -EPROTO;
+			break;
+		}
+		ret = 0;
+	}
+#if VLA11_ESD_DEBUG
+	ctx->checks++;
+	ctx->last_ret = ret;
+	if (!ret)
+		memcpy(ctx->sample, data, sizeof(ctx->sample));
+#endif
+out:
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(jn3929595a_esd_sample);
+
+/* Serialize display_power writes with the complete OFF -> ON transaction.
+ * Never hold the panel command lock across a modeset (callbacks take it).
+ */
+int jn3929595a_esd_begin(struct drm_panel *panel, u32 power_seq)
+{
+	struct jn3929595a *ctx;
+	u32 seq;
+	int ret;
+
+	if (!panel || panel->funcs != &jn3929595a_panel_funcs)
+		return -ENODEV;
+	ctx = to_jn3929595a(panel);
+	if (!mutex_trylock(&ctx->power_lock))
+		return -EBUSY;
+	ret = jn3929595a_esd_sample(panel, &seq, NULL);
+	mutex_lock(&ctx->lock);
+	if (!ret && (seq != power_seq || seq != ctx->power_seq))
+		ret = -ECANCELED;
+	if (!ret)
+		ctx->recovering = true;
+	mutex_unlock(&ctx->lock);
+	if (ret)
+		mutex_unlock(&ctx->power_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(jn3929595a_esd_begin);
+
+void jn3929595a_esd_end(struct drm_panel *panel)
+{
+	struct jn3929595a *ctx = to_jn3929595a(panel);
+
+	mutex_lock(&ctx->lock);
+	ctx->recovering = false;
+	mutex_unlock(&ctx->lock);
+	mutex_unlock(&ctx->power_lock);
+}
+EXPORT_SYMBOL_GPL(jn3929595a_esd_end);
+
+static ssize_t esd_status_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct jn3929595a *ctx = dev_get_drvdata(dev);
+#if VLA11_ESD_DEBUG
+	ssize_t n;
+
+	mutex_lock(&ctx->lock);
+	n = sysfs_emit(buf, "profile=%u touch=%u checks=%u ret=%d last_complete=%4ph\n",
+		       ctx->esd, ctx->touch_confirmed, ctx->checks,
+		       ctx->last_ret, ctx->sample);
+	mutex_unlock(&ctx->lock);
+	return n;
+#else
+	/* Keep the presence marker for clients that avoid a second reader. */
+	return sysfs_emit(buf, "%u\n", ctx->esd);
+#endif
+}
+static DEVICE_ATTR_RO(esd_status);
+
 static int jn3929595a_bl_update_status(struct backlight_device *bl)
 {
 	struct jn3929595a *ctx = bl_get_data(bl);
 	int ret = 0;
 
 	mutex_lock(&ctx->lock);
+	if (ctx->zero_brightness != !backlight_get_brightness(bl)) {
+		ctx->zero_brightness = !backlight_get_brightness(bl);
+		if (!ctx->recovering || !bl->props.brightness)
+			ctx->power_seq++;
+	}
 	if (ctx->prepared && !backlight_is_blank(bl))
 		ret = jn3929595a_set_brightness(ctx,
 					       backlight_get_brightness(bl));
@@ -388,6 +514,7 @@ static ssize_t display_power_store(struct device *dev,
 	if (ret)
 		return ret;
 
+	mutex_lock(&ctx->power_lock);
 	mutex_lock(&ctx->lock);
 	if (!ctx->prepared) {
 		ret = -EHOSTDOWN;
@@ -398,9 +525,11 @@ static ssize_t display_power_store(struct device *dev,
 		if (!ret) {
 			msleep(20);
 			ctx->display_on = display_on;
+			ctx->power_seq++;
 		}
 	}
 	mutex_unlock(&ctx->lock);
+	mutex_unlock(&ctx->power_lock);
 
 	return ret ? ret : count;
 }
@@ -408,6 +537,7 @@ static DEVICE_ATTR_RW(display_power);
 
 static struct attribute *jn3929595a_attrs[] = {
 	&dev_attr_display_power.attr,
+	&dev_attr_esd_status.attr,
 	NULL,
 };
 
@@ -428,6 +558,8 @@ static int jn3929595a_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	mutex_init(&ctx->lock);
+	mutex_init(&ctx->power_lock);
+	ctx->esd = violoop_vla11_esd_profile(dsi) == VLA11_ESD_JN;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	ctx->supply = devm_regulator_get(dev, "power");
 	if (IS_ERR(ctx->supply))

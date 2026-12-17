@@ -46,6 +46,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_panel.h>
 #include <drm/display/drm_dsc.h>
+#include <drm/violoop_vla11_esd.h>
 
 #include "panel-simple.h"
 
@@ -193,6 +194,7 @@ struct panel_desc {
 
 #define PANEL_SIMPLE_ESD_HISTORY_LEN	36
 
+#if VLA11_ESD_DEBUG
 struct panel_simple_esd_sample {
 	u64 time_ms;
 	u32 check;
@@ -206,6 +208,7 @@ struct panel_simple_esd_sample {
 	bool healthy;
 	bool transport_pending;
 };
+#endif
 
 struct panel_simple {
 	struct drm_panel base;
@@ -222,6 +225,9 @@ struct panel_simple {
 	bool esd_last_healthy;
 	bool esd_transport_fault_pending;
 	bool esd_post_pipeline_reinit_pending;
+	bool esd_fpt;
+	bool esd_fpt_candidate;
+	bool esd_retry_05;
 	u8 esd_power;
 	u8 esd_signal;
 	u8 esd_diagnostic;
@@ -233,10 +239,12 @@ struct panel_simple {
 	unsigned long esd_last_recovery;
 	unsigned long esd_last_host_request;
 	unsigned long esd_post_pipeline_reinit_after;
+#if VLA11_ESD_DEBUG
 	struct panel_simple_esd_sample
 		esd_history[PANEL_SIMPLE_ESD_HISTORY_LEN];
 	u32 esd_history_head;
 	u32 esd_history_count;
+#endif
 	struct delayed_work esd_work;
 	struct mutex dcs_lock;
 
@@ -273,9 +281,7 @@ struct panel_simple {
 #define PANEL_SIMPLE_ESD_FAIL_LIMIT	1
 #define PANEL_SIMPLE_ESD_COOLDOWN_MS	3000
 #define PANEL_SIMPLE_ESD_PIPELINE_SETTLE_MS	1000
-#define PANEL_SIMPLE_ESD_SIGNAL_ERROR	BIT(0)
-#define PANEL_SIMPLE_ESD_DIAGNOSTIC_ERROR	(BIT(6) | BIT(5) | BIT(4) | \
-						 BIT(1) | BIT(0))
+
 static void panel_simple_esd_work(struct work_struct *work);
 
 static void panel_simple_esd_start(struct panel_simple *p)
@@ -296,6 +302,11 @@ static void panel_simple_esd_stop(struct panel_simple *p)
 	if (p->esd_auto_recover) {
 		WRITE_ONCE(p->esd_watchdog_running, false);
 		cancel_delayed_work_sync(&p->esd_work);
+		if (p->esd_fpt) {
+			mutex_lock(&p->dcs_lock);
+			p->esd_retry_05 = false;
+			mutex_unlock(&p->dcs_lock);
+		}
 	}
 }
 
@@ -924,6 +935,8 @@ static int dcs_bl_update_status(struct backlight_device *bl)
 	int ret;
 
 	mutex_lock(&p->dcs_lock);
+	if (p->esd_fpt && !backlight_get_brightness(bl))
+		p->esd_retry_05 = false;
 	if (!p->prepared) {
 		ret = 0;
 		goto out;
@@ -986,6 +999,8 @@ static ssize_t display_power_store(struct device *dev,
 		if (!ret) {
 			panel_simple_msleep(20);
 			p->dcs_display_on = display_on;
+			if (!display_on)
+				p->esd_retry_05 = false;
 		}
 	}
 	mutex_unlock(&p->dcs_lock);
@@ -1033,14 +1048,15 @@ out:
 static bool panel_simple_esd_healthy(u8 power, u8 signal, u8 diagnostic,
 				    u8 errors)
 {
-	return power == 0x9c && !(signal & PANEL_SIMPLE_ESD_SIGNAL_ERROR) &&
-	       !(diagnostic & PANEL_SIMPLE_ESD_DIAGNOSTIC_ERROR) && !errors;
+	return vla11_esd_healthy(power, signal, diagnostic, errors);
 }
 
 static void panel_simple_esd_sample(struct panel_simple *p, int ret, u8 power,
 				   u8 signal, u8 diagnostic, u8 errors)
 {
+#if VLA11_ESD_DEBUG
 	struct panel_simple_esd_sample *sample;
+#endif
 
 	p->esd_last_error = ret;
 	p->esd_status_valid = !ret;
@@ -1050,6 +1066,7 @@ static void panel_simple_esd_sample(struct panel_simple *p, int ret, u8 power,
 	p->esd_signal = signal;
 	p->esd_diagnostic = diagnostic;
 	p->esd_dsi_errors = errors;
+#if VLA11_ESD_DEBUG
 	sample = &p->esd_history[p->esd_history_head];
 	sample->time_ms = ktime_to_ms(ktime_get_boottime());
 	sample->check = p->esd_checks;
@@ -1066,6 +1083,7 @@ static void panel_simple_esd_sample(struct panel_simple *p, int ret, u8 power,
 		PANEL_SIMPLE_ESD_HISTORY_LEN;
 	if (p->esd_history_count < PANEL_SIMPLE_ESD_HISTORY_LEN)
 		p->esd_history_count++;
+#endif
 }
 
 static int panel_simple_esd_recover_locked(struct panel_simple *p)
@@ -1077,6 +1095,8 @@ static int panel_simple_esd_recover_locked(struct panel_simple *p)
 	if (!p->prepared || !p->enabled || !p->dsi || !p->reset_gpio ||
 	    !p->dcs_display_on)
 		return -EHOSTDOWN;
+	/* A manual or pipeline recovery also consumes a deferred FPT event. */
+	p->esd_retry_05 = false;
 	dev_warn(p->base.dev, "panel ESD full reinit begin: check=%u failures=%u\n",
 		 p->esd_checks, p->esd_failures);
 	flags = p->dsi->mode_flags;
@@ -1125,10 +1145,17 @@ out:
 	p->dsi->mode_flags = flags;
 	p->esd_recoveries++;
 	panel_simple_esd_sample(p, ret, power, signal, diagnostic, errors);
+#if VLA11_ESD_DEBUG
 	dev_warn(p->base.dev,
 		 "panel ESD full reinit %s: ret=%d power=0x%02x signal=0x%02x diagnostic=0x%02x dsi_errors=%u attempts=%u\n",
 		 ret ? "failed" : "status verified", ret, power, signal,
 		 diagnostic, errors, p->esd_recoveries);
+#else
+	if (ret)
+		dev_warn_ratelimited(p->base.dev,
+			"panel ESD full reinit failed: ret=%d power=0x%02x signal=0x%02x diagnostic=0x%02x dsi_errors=%u attempts=%u\n",
+			ret, power, signal, diagnostic, errors, p->esd_recoveries);
+#endif
 	return ret;
 }
 
@@ -1138,7 +1165,8 @@ static void panel_simple_esd_work(struct work_struct *work)
 					      struct panel_simple, esd_work);
 	u8 power = 0, signal = 0, diagnostic = 0, errors = 0;
 	unsigned int delay_ms = PANEL_SIMPLE_ESD_INTERVAL_MS;
-	bool healthy, reinit = false;
+	unsigned long now, retry_at;
+	bool healthy, ready, reinit = false;
 	int ret, host_ret;
 
 	if (!READ_ONCE(p->esd_watchdog_running))
@@ -1147,15 +1175,24 @@ static void panel_simple_esd_work(struct work_struct *work)
 	/* A normal userspace display-off request must not trigger recovery. */
 	if (!p->prepared || !p->enabled || !p->dcs_display_on)
 		goto unlock;
+	if (p->esd_fpt_candidate && !p->esd_fpt)
+		p->esd_fpt = vla11_esd_touch_bound(p->base.dev->of_node, VLA11_ESD_FPT);
+	if (p->esd_fpt && p->base.backlight &&
+	    !backlight_get_brightness(p->base.backlight)) {
+		p->esd_retry_05 = false;
+		goto unlock;
+	}
 	ret = panel_simple_read_esd_status(p, &power, &signal,
 					   &diagnostic, &errors);
 	p->esd_checks++;
 	healthy = !ret && panel_simple_esd_healthy(power, signal, diagnostic, errors);
 	if (healthy) {
+#if VLA11_ESD_DEBUG
 		if (!p->esd_feedback_verified)
 			dev_info(p->base.dev,
 				 "panel ESD monitor armed: power=0x%02x interval=%ums\n",
 				 power, PANEL_SIMPLE_ESD_INTERVAL_MS);
+#endif
 		p->esd_feedback_verified = true;
 		p->esd_failures = 0;
 		if (p->esd_transport_fault_pending) {
@@ -1200,10 +1237,25 @@ static void panel_simple_esd_work(struct work_struct *work)
 			 ret, power);
 	}
 	panel_simple_esd_sample(p, ret, power, signal, diagnostic, errors);
+	now = jiffies;
+	retry_at = p->esd_last_recovery + msecs_to_jiffies(PANEL_SIMPLE_ESD_COOLDOWN_MS);
+	ready = !p->esd_last_recovery || time_after_eq(now, retry_at);
+	/*
+	 * Reading 05 clears it. Keep one confirmed FPT event through cooldown
+	 * even when the next read is clean. A transport fault already has its
+	 * own post-pipeline reinit and must not cause a second panel reset.
+	 */
+	if (p->esd_fpt && p->esd_feedback_verified) {
+		if (p->esd_transport_fault_pending || p->esd_post_pipeline_reinit_pending)
+			p->esd_retry_05 = false;
+		else if (!ret && errors && !ready)
+			p->esd_retry_05 = true;
+		if (p->esd_retry_05 && !ready)
+			delay_ms = max_t(unsigned int, 1, jiffies_to_msecs(retry_at - now));
+	}
 	if (p->esd_feedback_verified &&
-	    (reinit || p->esd_failures >= PANEL_SIMPLE_ESD_FAIL_LIMIT) &&
-	    (reinit || !p->esd_last_recovery || time_after_eq(jiffies,
-		p->esd_last_recovery + msecs_to_jiffies(PANEL_SIMPLE_ESD_COOLDOWN_MS)))) {
+	    (reinit || (ready && (p->esd_retry_05 ||
+				  p->esd_failures >= PANEL_SIMPLE_ESD_FAIL_LIMIT)))) {
 		ret = panel_simple_esd_recover_locked(p);
 		p->esd_last_recovery = jiffies;
 		p->esd_failures = 0;
@@ -1241,6 +1293,7 @@ static ssize_t esd_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(esd_status);
 
+#if VLA11_ESD_DEBUG
 static ssize_t esd_history_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
@@ -1265,6 +1318,7 @@ static ssize_t esd_history_show(struct device *dev,
 	return len;
 }
 static DEVICE_ATTR_RO(esd_history);
+#endif
 
 static ssize_t esd_recover_store(struct device *dev,
 				struct device_attribute *attr,
@@ -1299,7 +1353,9 @@ static const struct attribute_group panel_simple_dcs_attr_group = {
 
 static struct attribute *panel_simple_esd_attrs[] = {
 	&dev_attr_esd_status.attr,
+#if VLA11_ESD_DEBUG
 	&dev_attr_esd_history.attr,
+#endif
 	&dev_attr_esd_recover.attr,
 	NULL,
 };
@@ -5654,6 +5710,8 @@ static int panel_simple_dsi_probe(struct mipi_dsi_device *dsi)
 	dsi->mode_flags = desc->flags;
 	dsi->format = desc->format;
 	dsi->lanes = desc->lanes;
+	panel->esd_fpt_candidate = panel->esd_auto_recover &&
+		violoop_vla11_esd_profile(dsi) == VLA11_ESD_FPT;
 
 	err = mipi_dsi_attach(dsi);
 	if (err) {
