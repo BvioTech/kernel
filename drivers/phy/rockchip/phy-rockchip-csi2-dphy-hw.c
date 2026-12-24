@@ -748,6 +748,88 @@ static void csi2_dphy_config_dual_mode(struct csi2_dphy *dphy,
 	}
 }
 
+/*
+ * Only the released VLA11 LT7911EXC high-speed path has been characterized.
+ * Both LT queries below return cached state. Do not probe a sleeping bridge
+ * or perform I2C transactions from the CSI interrupt handlers.
+ */
+static bool vla11_dp_high_rate(struct csi2_dphy *dphy,
+			       struct v4l2_subdev *sensor_sd)
+{
+	struct v4l2_dv_timings timings = { 0 };
+	struct v4l2_bt_timings *bt = &timings.bt;
+	struct csi2_sensor *sensor;
+	u64 pixels;
+	u32 status;
+
+	if (!sensor_sd || !sensor_sd->dev ||
+	    dphy->drv_data->chip_id != CHIP_ID_RK3576 ||
+	    !dphy->clk_phase_set || dphy->clk_phase != 2 ||
+	    dphy->phy_index != 3 || dphy->data_rate_mbps != 2500 ||
+	    dphy->csi_info.csi_num != 1 || dphy->csi_info.csi_idx[0] != 3 ||
+	    !of_machine_is_compatible("violoop,rk3576-vla11") ||
+	    !of_device_is_compatible(sensor_sd->dev->of_node, "lontium,lt7911exc"))
+		return false;
+
+	sensor = sd_to_sensor(dphy, sensor_sd);
+	if (!sensor || sensor->lanes != 4 ||
+	    sensor->mbus.type != V4L2_MBUS_CSI2_DPHY ||
+	    v4l2_subdev_call(sensor_sd, video, g_input_status, &status) ||
+	    status || v4l2_subdev_call(sensor_sd, video, g_dv_timings, &timings) ||
+	    timings.type != V4L2_DV_BT_656_1120 || bt->interlaced ||
+	    bt->width != 3840 || bt->height != 2160)
+		return false;
+
+	pixels = (u64)V4L2_DV_BT_FRAME_WIDTH(bt) * V4L2_DV_BT_FRAME_HEIGHT(bt);
+	return pixels && bt->pixelclock >= pixels * 59 &&
+	       bt->pixelclock <= pixels * 61;
+}
+
+/* Called in process context with dphy->mutex held. No reset, lane or
+ * THS_SETTLE change. A readback mismatch invalidates the entire trial.
+ */
+static int vla11_dp_set_phase(struct csi2_dphy *dphy, u8 old, u8 tap)
+{
+	struct csi2_dphy_hw *hw = dphy->dphy_hw;
+	u32 lanes = 0, before = 0, after = 0;
+	int ret = -EAGAIN;
+
+	lockdep_assert_held(&dphy->mutex);
+	if (!dphy->is_streaming || !hw || tap > 2 ||
+	    !vla11_dp_high_rate(dphy, get_remote_sensor(&dphy->sd)))
+		return -ENOLINK;
+
+	mutex_lock(&hw->mutex);
+	if (hw->lane_mode != LANE_MODE_FULL || atomic_read(&hw->stream_cnt) != 1)
+		goto out;
+
+	read_csi2_dphy_reg(hw, CSI2PHY_REG_CTRL_LANE_ENABLE, &lanes);
+	if ((lanes & GENMASK(6, 2)) != GENMASK(6, 2))
+		goto out;
+
+	read_csi2_dphy_reg(hw, CSI2PHY_CLK_PHASE, &before);
+	if ((before & CSI2_DPHY_CLK_PHASE_MASK) != (old << 4))
+		goto out;
+
+	write_csi2_dphy_reg_mask(hw, CSI2PHY_CLK_PHASE, tap << 4,
+				CSI2_DPHY_CLK_PHASE_MASK);
+	read_csi2_dphy_reg(hw, CSI2PHY_CLK_PHASE, &after);
+	if (after != ((before & ~CSI2_DPHY_CLK_PHASE_MASK) | (tap << 4))) {
+		write_csi2_dphy_reg_mask(hw, CSI2PHY_CLK_PHASE, old << 4,
+					CSI2_DPHY_CLK_PHASE_MASK);
+		read_csi2_dphy_reg(hw, CSI2PHY_CLK_PHASE, &lanes);
+		dev_err_ratelimited(dphy->dev,
+				    "DP phase %u readback %#x, restore %#x (was %#x)\n",
+				    tap, after, lanes, before);
+		ret = -EIO;
+		goto out;
+	}
+	ret = 0;
+out:
+	mutex_unlock(&hw->mutex);
+	return ret;
+}
+
 static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 					struct v4l2_subdev *sd)
 {
@@ -760,6 +842,8 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 	int i, hsfreq = 0;
 	u32 val = 0, pre_val = 0;
 	u32 phase_before = 0, phase_early = 0, phase_lanes = 0;
+	u32 clk_phase = dphy->clk_phase;
+	bool tune;
 	u8 lvds_width = 0;
 
 	if (!sensor_sd)
@@ -767,6 +851,12 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 	sensor = sd_to_sensor(dphy, sensor_sd);
 	if (!sensor)
 		return -ENODEV;
+
+	tune = vla11_dp_high_rate(dphy, sensor_sd);
+	if (tune && dphy->dp_resume_mask)
+		clk_phase = dphy->dp_resume_tap;
+	else if (tune && dphy->dp_trained)
+		clk_phase = dphy->dp_last_good;
 
 	mutex_lock(&hw->mutex);
 
@@ -822,11 +912,11 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 		}
 		read_csi2_dphy_reg(hw, CSI2PHY_CLK_PHASE, &phase_before);
 		write_csi2_dphy_reg_mask(hw, CSI2PHY_CLK_PHASE,
-					dphy->clk_phase << 4,
+					clk_phase << 4,
 					CSI2_DPHY_CLK_PHASE_MASK);
 		read_csi2_dphy_reg(hw, CSI2PHY_CLK_PHASE, &phase_early);
 		if ((phase_early & CSI2_DPHY_CLK_PHASE_MASK) !=
-		    (dphy->clk_phase << 4)) {
+		    (clk_phase << 4)) {
 			dev_err(dphy->dev, "clk-phase pre-enable readback mismatch\n");
 			goto err_clk_phase;
 		}
@@ -938,10 +1028,10 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 				 "clk-phase=%u stage=post-calibration phy_index=%d reg=%pa+0x38 "
 				 "lanes_before_enable=0x%08x phase_before=0x%08x "
 				 "pre_lane_readback=0x%08x retained=0x%08x\n",
-				 dphy->clk_phase, dphy->phy_index, &hw->res->start,
+				 clk_phase, dphy->phy_index, &hw->res->start,
 				 phase_lanes, phase_before, phase_early, readback);
 			if ((readback & CSI2_DPHY_CLK_PHASE_MASK) !=
-			    (dphy->clk_phase << 4)) {
+			    (clk_phase << 4)) {
 				dev_err(dphy->dev, "clk-phase changed after lane enable\n");
 				goto err_clk_phase;
 			}
@@ -995,6 +1085,9 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 		}
 	}
 
+	dphy->dp_set_phase = tune ? vla11_dp_set_phase : NULL;
+	if (tune)
+		dphy->dp_start_phase = clk_phase;
 	atomic_inc(&hw->stream_cnt);
 
 	mutex_unlock(&hw->mutex);
@@ -1002,6 +1095,10 @@ static int csi2_dphy_hw_stream_on(struct csi2_dphy *dphy,
 	return 0;
 
 err_clk_phase:
+	if (tune) {
+		dphy->dp_trained = false;
+		dphy->dp_resume_mask = 0;
+	}
 	/* stream_cnt was not incremented; do not call stream_off here. */
 	write_csi2_dphy_reg(hw, CSI2PHY_REG_CTRL_LANE_ENABLE, 0x01);
 	csi2_dphy_hw_do_reset(hw);
@@ -1014,6 +1111,7 @@ static int csi2_dphy_hw_stream_off(struct csi2_dphy *dphy,
 {
 	struct csi2_dphy_hw *hw = dphy->dphy_hw;
 
+	dphy->dp_set_phase = NULL;
 	if (atomic_dec_return(&hw->stream_cnt))
 		return 0;
 

@@ -477,7 +477,10 @@ static int csi2_dphy_update_config(struct v4l2_subdev *sd)
 		if (dphy->drv_data->chip_id != CHIP_ID_RK3568 &&
 		    dphy->drv_data->chip_id != CHIP_ID_RV1106) {
 			csi_idx = dphy->csi_info.csi_idx[i];
-			rockchip_csi2_dphy_attach_hw(dphy, csi_idx, i);
+			ret = rockchip_csi2_dphy_attach_hw(dphy, csi_idx, i);
+			if (ret && dphy->drv_data->chip_id == CHIP_ID_RK3576 &&
+			    dphy->csi_info.csi_num == 1 && csi_idx == 3)
+				return ret;
 		}
 		if (dphy->csi_info.dphy_vendor[i] == PHY_VENDOR_INNO) {
 			ret = v4l2_subdev_call(sensor_sd, core, ioctl,
@@ -683,6 +686,9 @@ static int csi2_dphy_s_stream(struct v4l2_subdev *sd, int on)
 
 		ret = csi2_dphy_enable_clk(dphy);
 		if (ret) {
+			if (dphy->drv_data->chip_id == CHIP_ID_RK3576 &&
+			    dphy->csi_info.csi_num == 1 && dphy->csi_info.csi_idx[0] == 3)
+				rockchip_csi2_dphy_detach_hw(dphy, 3, 0);
 			mutex_unlock(&dphy->mutex);
 			return ret;
 		}

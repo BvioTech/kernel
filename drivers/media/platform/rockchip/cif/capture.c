@@ -7731,6 +7731,7 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 	struct v4l2_device *v4l2_dev = &dev->v4l2_dev;
 	struct rkcif_sensor_info *sensor_info = dev->active_sensor;
 	struct rkcif_sensor_info *terminal_sensor = NULL;
+	struct rkcif_dp_handoff handoff = { 0 };
 	struct rkmodule_hdr_cfg hdr_cfg;
 	struct rkcif_csi_info csi_info = {0};
 	int rkmodule_stream_seq = RKMODULE_START_STREAM_DEFAULT;
@@ -7848,6 +7849,20 @@ int rkcif_do_start_stream(struct rkcif_stream *stream, enum rkcif_stream_mode mo
 		}
 	}
 	mutex_unlock(&hw_dev->dev_lock);
+
+	/* The route and runtime PM are owned, but CIF DMA is still off.
+	 * Do not expose probe packets to VB2 or interrupt a running pipe.
+	 */
+	if (dev->chip_id == CHIP_RK3576_CIF && csi_info.csi_num == 1 &&
+	    csi_info.csi_idx[0] == 3 && mode == RKCIF_STREAM_MODE_CAPTURE &&
+	    stream->cur_stream_mode == RKCIF_STREAM_MODE_NONE &&
+	    stream->id == RKCIF_STREAM_MIPI_ID0 && dev->active_sensor &&
+	    dev->active_sensor->mbus.type == V4L2_MBUS_CSI2_DPHY) {
+		ret = rkcif_csi2_dp_prepare(dev->active_sensor->sd,
+					    terminal_sensor->sd, &handoff);
+		if (ret)
+			goto destroy_buf;
+	}
 
 	if (mode == RKCIF_STREAM_MODE_CAPTURE)
 		tasklet_enable(&stream->vb_done_tasklet);
@@ -8007,6 +8022,8 @@ destroy_buf:
 	}
 
 out:
+	if (handoff.host)
+		rkcif_csi2_dp_finish(&handoff);
 	mutex_unlock(&dev->stream_lock);
 	return ret;
 }
@@ -14145,6 +14162,15 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 			return;
 		}
 
+		/* A CIF fault invalidates qualification but does not imply bad
+		 * clock phase. Never count a dropped/overflowed frame as clean.
+		 */
+		if (cif_dev->chip_id == CHIP_RK3576_CIF &&
+		    cif_dev->csi_host_idx == 3 && mbus->type == V4L2_MBUS_CSI2_DPHY &&
+		    (intstat & (CSI_SIZE_ERR | CSI_FIFO_OVERFLOW_V1 |
+				CSI_BANDWIDTH_LACK_V1 | CSI_ALL_ERROR_INTEN_V1)))
+			rkcif_csi2_dp_frame(cif_dev->active_sensor->sd, false);
+
 		if (intstat & CSI_SIZE_ERR) {
 			if (cif_dev->chip_id >= CHIP_RK3588_CIF) {
 				cif_dev->err_state_work.size_id0 = rkcif_read_register(cif_dev,
@@ -14382,6 +14408,14 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 				}
 			}
 			rkcif_monitor_reset_event(cif_dev);
+			if (cif_dev->chip_id == CHIP_RK3576_CIF &&
+			    cif_dev->csi_host_idx == 3 && mipi_id == RKCIF_STREAM_MIPI_ID0 &&
+			    mbus->type == V4L2_MBUS_CSI2_DPHY && !stream->stopping &&
+			    (stream->dma_en & RKCIF_DMAEN_BY_VICAP))
+				rkcif_csi2_dp_frame(cif_dev->active_sensor->sd,
+						    !(intstat & CSI_BANDWIDTH_LACK_V1) &&
+						    (stream->frame_phase == 1 ||
+						     stream->frame_phase == 2));
 			cif_dev->irq_stats.frm_end_cnt[stream->id]++;
 			rkcif_check_one_to_multi_sub_stream_stop_state(cif_dev);
 		}

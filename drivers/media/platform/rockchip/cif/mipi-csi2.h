@@ -4,6 +4,8 @@
 #define _RKCIF_MIPI_CSI2_H_
 
 #include <linux/notifier.h>
+#include <linux/workqueue.h>
+#include "dp-phase.h"
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
@@ -141,6 +143,16 @@ struct csi2_err_stats {
 	unsigned int cnt;
 };
 
+struct csi2_dp_monitor {
+	spinlock_t lock;
+	struct delayed_work work;
+	struct csi2_dphy *phy;
+	unsigned long settle_end;
+	struct dp_phase_state state;
+	bool prepared; /* Protected by csi2->lock during one STREAMON. */
+	bool enabled;
+};
+
 struct csi2_dev {
 	struct device		*dev;
 	struct v4l2_subdev	sd;
@@ -175,6 +187,7 @@ struct csi2_dev {
 	struct rkcif_csi_info	csi_info;
 	const char		*dev_name;
 	int			sw_dbg;
+	struct csi2_dp_monitor	dp;
 };
 
 struct csi2_hw {
@@ -199,6 +212,18 @@ struct csi2_hw {
 u32 rkcif_csi2_get_sof(struct csi2_dev *csi2_dev);
 void rkcif_csi2_set_sof(struct csi2_dev *csi2_dev, u32 seq);
 void rkcif_csi2_event_inc_sof(struct csi2_dev *csi2_dev);
+
+/* Scoped to one STREAMON under the CIF stream lock. */
+struct rkcif_dp_handoff {
+	struct csi2_dev *host;
+	struct v4l2_subdev *phy;
+	struct v4l2_subdev *terminal;
+};
+
+int rkcif_csi2_dp_prepare(struct v4l2_subdev *sd, struct v4l2_subdev *terminal,
+			  struct rkcif_dp_handoff *handoff);
+void rkcif_csi2_dp_finish(struct rkcif_dp_handoff *handoff);
+void rkcif_csi2_dp_frame(struct v4l2_subdev *sd, bool valid);
 int rkcif_csi2_plat_drv_init(void);
 void rkcif_csi2_plat_drv_exit(void);
 int rkcif_csi2_hw_plat_drv_init(void);
