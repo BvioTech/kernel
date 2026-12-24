@@ -2560,11 +2560,32 @@ out:
 	return ret ? ret : count;
 }
 
+/* Reading registers pauses the IRQ worker and can cancel the work for
+ * a just-arrived READY edge. Revalidate through the normal timing worker
+ * before STREAMON instead of leaving NO_SIGNAL cached for another second.
+ * The event is a hint only. Never clear nosignal based on E0:84 alone.
+ */
+static bool lt7911exc_dp_recheck_needed(struct lt7911exc *lt, u8 event)
+{
+	const struct v4l2_bt_timings *bt = &lt->timings.bt;
+
+	if (!lt->runtime_registered || !lt->runtime_paused || !lt->hw_powered ||
+	    lt->streaming || !lt->nosignal)
+		return false;
+	if (event != LT7911EXC_VIDEO_READY && event != LT7911EXC_AUDIO_READY)
+		return false;
+
+	return lt->timings.type == V4L2_DV_BT_656_1120 && !bt->interlaced &&
+	       bt->width == 3840 && bt->height == 2160 && fps_calc(bt) == 60 &&
+	       of_machine_is_compatible("violoop,rk3576-vla11");
+}
+
 static ssize_t registers_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct lt7911exc *lt = to_lt7911exc(i2c_get_clientdata(to_i2c_client(dev)));
 	u8 event = 0;
+	bool recheck;
 	int ret;
 
 	if (!mutex_trylock(&lt->fw_lock))
@@ -2578,7 +2599,10 @@ static ssize_t registers_show(struct device *dev,
 	ret = lt7911exc_check_chip_id(lt);
 	if (!ret)
 		ret = i2c_rd(&lt->sd, LT7911EXC_VIDEO_STATUS, &event, 1);
+	recheck = !ret && lt7911exc_dp_recheck_needed(lt, event);
 	lt7911exc_fw_resume_runtime(lt);
+	if (recheck)
+		mod_delayed_work(system_wq, &lt->delayed_work_res_change, 0);
 	if (!ret)
 		ret = sysfs_emit(buf, "chip_id=0x%04x video_status=0x%02x\n",
 				 LT7911EXC_CHIPID, event);

@@ -93,6 +93,13 @@ struct csi2_dphy {
 	struct rkmodule_csi_dphy_param dphy_param;
 	u32 clk_phase;
 	bool clk_phase_set;
+	/* VLA11 LT7911EXC only. Never rewrite the board's clk_phase. */
+	int (*dp_set_phase)(struct csi2_dphy *dphy, u8 old, u8 tap);
+	u8 dp_start_phase;
+	u8 dp_last_good;
+	u8 dp_resume_mask;
+	u8 dp_resume_tap;
+	bool dp_trained;
 };
 
 struct dphy_hw_drv_data {
